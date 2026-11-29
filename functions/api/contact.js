@@ -45,6 +45,25 @@ async function forwardWecom(webhook, content, lead) {
   }
 }
 
+/** 询盘台账上报（2026-11-29 新增）：转发结果落 EASELL ECS 台账，供每周周报汇总。
+ *  尽力而为：未配置环境变量或请求失败只留日志，绝不影响询盘主链路。
+ *  注：易采通现役走 ECS 版 contact-server（已在服务端自落台账），本 CF 版为备用链路。 */
+async function reportLeadLog(env, record) {
+  const url = (env && env.LEAD_LOG_URL) || '';
+  const token = (env && env.LEAD_LOG_TOKEN) || '';
+  if (!url || !token) { console.log('[leadlog] skipped: LEAD_LOG_URL/LEAD_LOG_TOKEN not set'); return; }
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-lead-token': token },
+      body: JSON.stringify(record),
+    });
+    if (!r.ok) console.error('[leadlog] rejected:', r.status);
+  } catch (e) {
+    console.error('[leadlog] failed:', e && e.message);
+  }
+}
+
 function page(title, body, status = 200) {
   return new Response(
     `<!doctype html>
@@ -173,6 +192,23 @@ export async function onRequestPost({ request, env }) {
     if (wecomHook) await forwardWecom(wecomHook, content, lead);
     else console.log('[contact] no webhook configured. Lead:', JSON.stringify(lead));
   }
+
+  // 台账上报（结构化记录，供每周周报汇总；ECS 现役链路已在服务端自落，此处为 CF 备用链路）
+  await reportLeadLog(env, {
+    site: 'EASELL-CF',
+    ts: new Date().toISOString(),
+    name: lead.name,
+    org: lead.org,
+    phone: lead.phone,
+    email: lead.email,
+    region: lead.region,
+    topic: lead.topic,
+    message: lead.message,
+    from: lead.from,
+    ref: lead.ref,
+    trail: lead.trail,
+    channel: dingOk ? 'dingtalk' : 'fallback/none',
+  });
 
   return page(
     '留言已收到',

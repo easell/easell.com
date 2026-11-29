@@ -5,6 +5,12 @@
 // 运行：DINGTALK_WEBHOOK_URL='https://oapi.dingtalk.com/robot/send?access_token=...' DINGTALK_SECRET='SEC...' PORT=8787 node contact-server.cjs
 // （生产用 systemd：deploy-aliyun/easell-contact.service）
 // 环境变量：DINGTALK_WEBHOOK_URL / DINGTALK_SECRET 为主；WECOM_WEBHOOK_URL 为企微兜底（钉钉不可用时）
+// 2026-11-29 新增询盘台账（五站共用）：
+//   LEAD_LOG_TOKEN = 台账接口令牌（CF 四站与自动化共用同名值）
+//   LEAD_LOG_DIR   = 台账 JSONL 目录（默认 /opt/easell/leadlog，按月分文件）
+//   POST /api/lead-log  （token）五站上报一条结构化询盘记录
+//   GET  /api/lead-log?from=&to=&mode=raw|summary （token）按时间窗取原始记录或汇总
+//   POST /api/lead-ding  （token）{title,text} → 转发 markdown 到钉钉询盘群（周报用）
 
 const http = require('http');
 const https = require('https');
@@ -16,6 +22,10 @@ const DING_WEBHOOK = process.env.DINGTALK_WEBHOOK_URL || '';
 const DING_SECRET = process.env.DINGTALK_SECRET || '';
 const WECOM_WEBHOOK = process.env.WECOM_WEBHOOK_URL || '';
 const ALLOWED_HOST = process.env.ALLOWED_HOST || 'www.easell.com';
+const LEAD_TOKEN = process.env.LEAD_LOG_TOKEN || '';
+const LEAD_DIR = process.env.LEAD_LOG_DIR || '/opt/easell/leadlog';
+const fs = require('fs');
+const path = require('path');
 const HOTLINE = '0731-88766800';
 
 /** 清洗转企微 markdown 的文本（与 CF 版一致） */
@@ -117,12 +127,12 @@ function dingSignedUrl() {
   return `${DING_WEBHOOK}${DING_WEBHOOK.includes('?') ? '&' : '?'}timestamp=${ts}&sign=${sign}`;
 }
 
-/** 转发到群机器人：钉钉为主，企微兜底；返回 {channel, ok} */
-async function forwardMessage(content) {
+/** 转发到群机器人：钉钉为主，企微兜底；返回 {channel, ok}；title 可自定义（周报用） */
+async function forwardMessage(content, title = 'Easell Contact') {
   if (DING_WEBHOOK && DING_SECRET) {
     const url = dingSignedUrl();
     const j = await postJson(url, {
-      msgtype: 'markdown', markdown: { title: 'Easell Contact', text: content },
+      msgtype: 'markdown', markdown: { title, text: content },
     });
     if (j.errcode === 0) return { channel: 'dingtalk', ok: true, result: j };
     console.error('DINGTALK REJECTED:', JSON.stringify(j));
@@ -139,13 +149,170 @@ async function forwardMessage(content) {
   return { channel: 'none', ok: false, skipped: true };
 }
 
+/* ───────────────────────── 询盘台账（2026-11-29 新增）───────────────────────── */
+
+/** 常量时间比较令牌，防时序侧信道；支持 header x-lead-token 或 query ?token= */
+function leadTokenOk(req, u) {
+  if (!LEAD_TOKEN) return false;
+  const got = String(req.headers['x-lead-token'] || u.searchParams.get('token') || '');
+  const a = Buffer.from(got);
+  const b = Buffer.from(LEAD_TOKEN);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function jsonOut(res, status, obj) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(obj));
+}
+
+/** 读取 JSON 请求体（≤256KB），失败返回 null */
+function readJsonBody(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let size = 0;
+    let dead = false;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > 256 * 1024) { dead = true; resolve(null); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      if (dead) return;
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+      catch { resolve(null); }
+    });
+    req.on('error', () => resolve(null));
+  });
+}
+
+/** 追加一条台账记录（按月分文件）；目录不存在自动创建 */
+function appendLead(record) {
+  const ts = String(record.ts || new Date().toISOString());
+  const rec = { ...record, ts, _received: new Date().toISOString() };
+  const file = path.join(LEAD_DIR, `leads-${ts.slice(0, 7)}.jsonl`);
+  fs.mkdirSync(LEAD_DIR, { recursive: true });
+  fs.appendFileSync(file, JSON.stringify(rec) + '\n', 'utf8');
+  return rec;
+}
+
+/** 读取全部台账记录（按月文件名排序）；缺目录返回空数组 */
+function loadLeads() {
+  const out = [];
+  let files = [];
+  try { files = fs.readdirSync(LEAD_DIR).filter((f) => f.endsWith('.jsonl')).sort(); }
+  catch { return out; }
+  for (const f of files) {
+    const lines = fs.readFileSync(path.join(LEAD_DIR, f), 'utf8').split('\n');
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try { out.push(JSON.parse(line)); } catch { /* 跳过坏行 */ }
+    }
+  }
+  return out;
+}
+
+/** 台账记录的国别/意向归一（五站字段名不同） */
+function leadCountry(r) { return String(r.country || r.region || '').trim(); }
+function leadTopic(r) {
+  if (Array.isArray(r.intents) && r.intents.length) return r.intents.join(', ');
+  return String(r.topic || r.formType || r.market || '').trim();
+}
+function leadCompany(r) { return String(r.org || r.company || r.name || '').trim(); }
+
+/** 汇总：总数/各站/按天/国别/意向/高分线索 */
+function summarizeLeads(records) {
+  const bySite = {};
+  const byDay = {};
+  for (const r of records) {
+    const site = String(r.site || 'UNKNOWN');
+    const s = (bySite[site] ||= { total: 0, byGrade: {}, countries: {}, topics: {} });
+    s.total += 1;
+    const grade = String(r.grade || '—');
+    s.byGrade[grade] = (s.byGrade[grade] || 0) + 1;
+    const c = leadCountry(r) || '—';
+    s.countries[c] = (s.countries[c] || 0) + 1;
+    const t = leadTopic(r) || '—';
+    s.topics[t] = (s.topics[t] || 0) + 1;
+    const day = String(r.ts || '').slice(0, 10);
+    if (day) byDay[day] = (byDay[day] || 0) + 1;
+  }
+  // 各站只保留出现最多的前 5 项，避免周报膨胀
+  for (const s of Object.values(bySite)) {
+    const top = (m) => Object.fromEntries(Object.entries(m).sort((a, b) => b[1] - a[1]).slice(0, 5));
+    s.countries = top(s.countries);
+    s.topics = top(s.topics);
+  }
+  const hot = records
+    .filter((r) => r.grade === 'A' || Number(r.score) >= 10)
+    .map((r) => ({ site: r.site, ts: r.ts, name: r.name, company: leadCompany(r), email: r.email, country: leadCountry(r), score: r.score, grade: r.grade }));
+  return {
+    total: records.length,
+    bySite: Object.fromEntries(Object.entries(bySite).map(([k, v]) => [k, v.total])),
+    detail: bySite,
+    byDay,
+    hotLeads: hot,
+  };
+}
+
+/** 处理 /api/lead-log：POST=上报，GET=取数（mode=raw|summary） */
+async function handleLeadLog(req, res, u) {
+  if (!leadTokenOk(req, u)) return jsonOut(res, 401, { ok: false, error: 'unauthorized' });
+  if (req.method === 'POST') {
+    const body = await readJsonBody(req);
+    if (!body || typeof body !== 'object') return jsonOut(res, 400, { ok: false, error: 'invalid json' });
+    if (!body.site) return jsonOut(res, 400, { ok: false, error: 'site required' });
+    try {
+      const rec = appendLead(body);
+      console.log('[leadlog] saved:', rec.site, rec.ts);
+      return jsonOut(res, 200, { ok: true });
+    } catch (e) {
+      console.error('[leadlog] save FAILED:', e.message);
+      return jsonOut(res, 500, { ok: false, error: 'save failed' });
+    }
+  }
+  if (req.method === 'GET') {
+    const from = u.searchParams.get('from') || '0000-01-01';
+    const to = u.searchParams.get('to') || '9999-12-31';
+    const mode = u.searchParams.get('mode') || 'summary';
+    const all = loadLeads().filter((r) => {
+      const d = String(r.ts || '').slice(0, 10);
+      return d >= from && d <= to; // to 为闭区间日期
+    });
+    if (mode === 'raw') return jsonOut(res, 200, { ok: true, count: all.length, records: all });
+    return jsonOut(res, 200, { ok: true, count: all.length, summary: summarizeLeads(all) });
+  }
+  return jsonOut(res, 405, { ok: false, error: 'method not allowed' });
+}
+
+/** 处理 /api/lead-ding：POST {title,text} → 转发钉钉询盘群（自动化周报回发用） */
+async function handleLeadDing(req, res, u) {
+  if (!leadTokenOk(req, u)) return jsonOut(res, 401, { ok: false, error: 'unauthorized' });
+  if (req.method !== 'POST') return jsonOut(res, 405, { ok: false, error: 'method not allowed' });
+  const body = await readJsonBody(req);
+  if (!body || !body.text) return jsonOut(res, 400, { ok: false, error: 'text required' });
+  const title = String(body.title || '五站询盘周报').slice(0, 64);
+  const text = String(body.text).slice(0, 18000);
+  const delivery = await forwardMessage(text, title);
+  if (!delivery.ok) console.error('[lead-ding] forward FAILED:', JSON.stringify(delivery.result));
+  return jsonOut(res, delivery.ok ? 200 : 502, { ok: delivery.ok, channel: delivery.channel });
+}
+
+/* ───────────────────────── 主路由 ───────────────────────── */
+
 const server = http.createServer(async (req, res) => {
   const respond = ({ status, html }) => {
     res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
     res.end(html);
   };
 
-  if (req.url.split('?')[0] !== '/api/contact') {
+  let u;
+  try { u = new URL(req.url, 'http://127.0.0.1'); } catch { u = new URL('/', 'http://127.0.0.1'); }
+  const route = u.pathname;
+
+  if (route === '/api/lead-log') return handleLeadLog(req, res, u);
+  if (route === '/api/lead-ding') return handleLeadDing(req, res, u);
+
+  if (route !== '/api/contact') {
     res.writeHead(404, { 'content-type': 'text/plain' });
     return res.end('Not Found');
   }
@@ -244,6 +411,20 @@ const server = http.createServer(async (req, res) => {
     console.error(`[contact] ${delivery.channel} forward FAILED:`, JSON.stringify(delivery.result), '— lead:', JSON.stringify(lead));
   } else {
     console.log(`[contact] ${delivery.channel} forwarded ok:`, lead.name, lead.org, lead.topic);
+  }
+
+  // 易采通自己的询盘也落台账（ECS 端直写，尽力而为不阻塞响应）
+  try {
+    appendLead({
+      site: 'EASELL',
+      name: lead.name, org: lead.org, phone: lead.phone, email: lead.email,
+      region: lead.region, topic: lead.topic, message: lead.message,
+      from: lead.from, ref: lead.ref, trail: lead.trail,
+      channel: delivery.channel,
+      ts: new Date().toISOString(),
+    });
+  } catch (e) {
+    console.error('[leadlog] easell self-log failed:', e.message);
   }
 
   respond(page('留言已收到',
