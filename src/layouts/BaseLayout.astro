@@ -190,11 +190,11 @@ const allLd = [orgLd, websiteLd, ...(crumbLd ? [crumbLd] : []), ...pageLd];
         } catch {}
       })();
     </script>
-    <script>
+    <script is:inline>
       window.okkiConfigs = window.okkiConfigs || [];
       function okkiAdd() { okkiConfigs.push(arguments); };
       okkiAdd("analytics", { siteId: "407189-34742", gId: "" });
     </script>
-    <script async src="//tfile.xiaoman.cn/okki/analyze.js?id=407189-34742-"></script>
+    <script is:inline async src="//tfile.xiaoman.cn/okki/analyze.js?id=407189-34742-"></script>
   </body>
 </html>
