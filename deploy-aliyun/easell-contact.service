@@ -15,7 +15,7 @@ Environment=ALLOWED_HOST=www.easell.com
 # 询盘台账（2026-11-29 新增）：令牌与 CF 四站 LEAD_LOG_TOKEN 同值，⚠️ 真实值只在服务器上填入
 Environment='LEAD_LOG_TOKEN=填台账令牌'
 Environment=LEAD_LOG_DIR=/opt/easell/leadlog
-ExecStart=/usr/bin/node /opt/easell/contact-server.cjs
+ExecStart=/usr/local/bin/node /opt/easell/contact-server.cjs
 Restart=always
 RestartSec=3
 StandardOutput=append:/var/log/easell-contact.log

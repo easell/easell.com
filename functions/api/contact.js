@@ -127,7 +127,7 @@ export async function onRequestPost({ request, env }) {
 
   const lead = {
     name: clean(form.get('name'), 50),
-    org: clean(form.get('org'), 120),
+    org: clean(form.get('company') || form.get('org'), 120),
     phone: clean(form.get('phone'), 40),
     email: clean(form.get('email'), 120),
     region: clean(form.get('region'), 60),
@@ -139,11 +139,11 @@ export async function onRequestPost({ request, env }) {
     receivedAt: new Date(Date.now() + 8 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 16) + '（北京时间）',
   };
 
-  // 必填校验：姓名、来意、至少一个联系方式（手机或邮箱）
-  if (!lead.name || !lead.topic || (!lead.phone && !lead.email)) {
+  // 必填校验：至少一个联系方式（手机或邮箱），其余选填由销售跟进补全
+  if (!lead.phone && !lead.email) {
     return page(
       '还差一点信息',
-      '<p>请返回补齐<strong>姓名</strong>、<strong>来意</strong>，并留下<strong>手机号或邮箱</strong>中的至少一项，方便我们回复你。</p>'
+      '<p>请返回留下<strong>手机号或邮箱</strong>中的至少一项，方便我们回复你。</p>'
     );
   }
   if (lead.phone && !isPhone(lead.phone)) {

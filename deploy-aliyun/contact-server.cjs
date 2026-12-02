@@ -364,7 +364,7 @@ const server = http.createServer(async (req, res) => {
 
   const lead = {
     name: clean(form.name, 50),
-    org: clean(form.org, 120),
+    org: clean(form.company || form.org, 120),
     phone: clean(form.phone, 40),
     email: clean(form.email, 120),
     region: clean(form.region, 60),
@@ -376,10 +376,10 @@ const server = http.createServer(async (req, res) => {
     receivedAt: new Date(Date.now() + 8 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 16) + '（北京时间）',
   };
 
-  // 必填校验：姓名、来意、至少一个联系方式
-  if (!lead.name || !lead.topic || (!lead.phone && !lead.email)) {
+  // 必填校验：至少一个联系方式（手机或邮箱），其余选填由销售跟进补全
+  if (!lead.phone && !lead.email) {
     return respond(page('还差一点信息',
-      '<p>请返回补齐<strong>姓名</strong>、<strong>来意</strong>，并留下<strong>手机号或邮箱</strong>中的至少一项，方便我们回复你。</p>'));
+      '<p>请返回留下<strong>手机号或邮箱</strong>中的至少一项，方便我们回复你。</p>'));
   }
   if (lead.phone && !isPhone(lead.phone)) {
     return respond(page('手机号格式不对', '<p>请返回检查手机号是否填完整（11 位），或改为填写邮箱。</p>'));

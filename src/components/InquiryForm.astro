@@ -31,17 +31,6 @@ const TOPICS = [
 
   <div class="row">
     <div class="field">
-      <label for={`${id}-name`}>姓名 <span class="req">*</span></label>
-      <input id={`${id}-name`} name="name" required autocomplete="name" placeholder="怎么称呼你" />
-    </div>
-    <div class="field">
-      <label for={`${id}-org`}>单位</label>
-      <input id={`${id}-org`} name="org" autocomplete="organization" placeholder="公司 / 单位名称（可选）" />
-    </div>
-  </div>
-
-  <div class="row">
-    <div class="field">
       <label for={`${id}-phone`}>手机 / 电话</label>
       <input id={`${id}-phone`} name="phone" inputmode="tel" autocomplete="tel" placeholder="手机号或座机" />
     </div>
@@ -54,12 +43,23 @@ const TOPICS = [
 
   <div class="row">
     <div class="field">
+      <label for={`${id}-company`}>单位</label>
+      <input id={`${id}-company`} name="company" autocomplete="organization" placeholder="公司 / 单位名称（可选）" />
+    </div>
+    <div class="field">
+      <label for={`${id}-name`}>姓名</label>
+      <input id={`${id}-name`} name="name" autocomplete="name" placeholder="怎么称呼你" />
+    </div>
+  </div>
+
+  <div class="row">
+    <div class="field">
       <label for={`${id}-region`}>所在地区</label>
       <input id={`${id}-region`} name="region" placeholder="如：长沙市岳麓区" />
     </div>
     <div class="field">
-      <label for={`${id}-topic`}>来意 <span class="req">*</span></label>
-      <select id={`${id}-topic`} name="topic" required>
+      <label for={`${id}-topic`}>来意</label>
+      <select id={`${id}-topic`} name="topic">
         <option value="">请选择</option>
         {TOPICS.map((t) => (
           <option value={t} selected={t === topic}>{t}</option>
