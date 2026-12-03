@@ -7,3 +7,10 @@ dist/
 # 本地私有文件（不进仓库）
 .deploy-hook-id
 scripts/.cf_api_token
+scripts/.srv_pwd
+
+# 本地工作区（截图、草稿、设计稿，不入库）
+_working/
+_archive/
+# 本地生成的审计清单
+link-audit.md
