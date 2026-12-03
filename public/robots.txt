@@ -16,4 +16,4 @@ Allow: /
 User-agent: 360Spider
 Allow: /
 
-Sitemap: https://www.easell.com/sitemap-index.xml
+Sitemap: https://www.easell.com/sitemap-0.xml
