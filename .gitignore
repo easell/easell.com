@@ -8,6 +8,7 @@ dist/
 .deploy-hook-id
 scripts/.cf_api_token
 scripts/.srv_pwd
+scripts/.okki_credentials.json
 
 # 本地工作区（截图、草稿、设计稿，不入库）
 _working/

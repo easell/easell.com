@@ -11,6 +11,10 @@
 //   POST /api/lead-log  （token）五站上报一条结构化询盘记录
 //   GET  /api/lead-log?from=&to=&mode=raw|summary （token）按时间窗取原始记录或汇总
 //   POST /api/lead-ding  （token）{title,text} → 转发 markdown 到钉钉询盘群（周报用）
+// 2026-12-04 新增：台账落盘后自动推 OKKI 线索（五站统一在此处，密钥只读 /opt/easell/.okki_credentials.json）
+//   OKKI 凭证文件：/opt/easell/.okki_credentials.json（client_id/client_secret/api_base）
+//   来源映射：EASELL→易采通官网 / KYSON→妙工 / MINGKAY→铭凯官网 / MOLYN→魔林官网 / YUHAO→御豪官网
+//   去重：同 email+site 24h 内只推一次；老客户编码填 WWW-<站点>-<时间戳>-<随机>，唯一可追溯。
 
 const http = require('http');
 const https = require('https');
@@ -24,6 +28,7 @@ const WECOM_WEBHOOK = process.env.WECOM_WEBHOOK_URL || '';
 const ALLOWED_HOST = process.env.ALLOWED_HOST || 'www.easell.com';
 const LEAD_TOKEN = process.env.LEAD_LOG_TOKEN || '';
 const LEAD_DIR = process.env.LEAD_LOG_DIR || '/opt/easell/leadlog';
+const OKKI_CRED_FILE = process.env.OKKI_CRED_FILE || '/opt/easell/.okki_credentials.json';
 const fs = require('fs');
 const path = require('path');
 const HOTLINE = '0731-88766800';
@@ -264,6 +269,8 @@ async function handleLeadLog(req, res, u) {
     try {
       const rec = appendLead(body);
       console.log('[leadlog] saved:', rec.site, rec.ts);
+      // 推 OKKI：不 await 到底层网络之外——用 fire-and-forget，访客响应不受 OKKI 可用性影响
+      pushToOkki(rec).catch((e) => console.error('[okki] unexpected error:', e.message));
       return jsonOut(res, 200, { ok: true });
     } catch (e) {
       console.error('[leadlog] save FAILED:', e.message);
@@ -295,6 +302,184 @@ async function handleLeadDing(req, res, u) {
   const delivery = await forwardMessage(text, title);
   if (!delivery.ok) console.error('[lead-ding] forward FAILED:', JSON.stringify(delivery.result));
   return jsonOut(res, delivery.ok ? 200 : 502, { ok: delivery.ok, channel: delivery.channel });
+}
+
+/* ───────────────────────── OKKI 线索直推（2026-12-04 新增）───────────────────────── */
+
+/** 站点 → OKKI 来源名（2026-12-04 已在后台建好五个来源，origin_list 传名称即自动匹配 ID） */
+const OKKI_ORIGIN = {
+  EASELL: '易采通官网',
+  'EASELL-CF': '易采通官网',
+  KYSON: '妙工',
+  MINGKAY: '铭凯官网',
+  MOLYN: '魔林官网',
+  YUHAO: '御豪官网',
+};
+
+/** 读 OKKI 凭证文件（本地绝对路径，绝不进仓库/日志）；失败返回 null */
+function loadOkkiCred() {
+  try {
+    const raw = fs.readFileSync(OKKI_CRED_FILE, 'utf8');
+    const c = JSON.parse(raw);
+    if (!c.client_id || !c.client_secret || !c.api_base) return null;
+    return c;
+  } catch (e) {
+    console.error('[okki] cred file unreadable:', OKKI_CRED_FILE, e.message);
+    return null;
+  }
+}
+
+/** 取 OKKI token（client_credentials 模式，8h 有效）；失败返回 null */
+function okkiToken(cred) {
+  return new Promise((resolve) => {
+    try {
+      const u = new URL('/v1/oauth2/access_token', cred.api_base);
+      const body = new URLSearchParams({
+        grant_type: 'client_credentials',
+        client_id: cred.client_id,
+        client_secret: cred.client_secret,
+        scope: 'lead',
+      }).toString();
+      const req = https.request(
+        { hostname: u.hostname, path: u.pathname, method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded', 'content-length': Buffer.byteLength(body) } },
+        (res) => {
+          let data = '';
+          res.on('data', (c) => (data += c));
+          res.on('end', () => {
+            try {
+              const j = JSON.parse(data);
+              resolve(j.access_token || null);
+            } catch { resolve(null); }
+          });
+        }
+      );
+      req.on('error', (e) => { console.error('[okki] token error:', e.message); resolve(null); });
+      req.setTimeout(10000, () => { req.destroy(new Error('timeout')); });
+      req.end(body);
+    } catch (e) {
+      console.error('[okki] token failed:', e.message);
+      resolve(null);
+    }
+  });
+}
+
+/** 推一条线索到 OKKI；成功返回 lead_id，失败返回 null（不抛错，不阻塞主链路） */
+function okkiPushLead(token, cred, payload) {
+  return new Promise((resolve) => {
+    try {
+      const u = new URL('/v1/lead/push', cred.api_base);
+      const body = JSON.stringify(payload);
+      const req = https.request(
+        { hostname: u.hostname, path: u.pathname, method: 'POST',
+          headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), Authorization: token } },
+        (res) => {
+          let data = '';
+          res.on('data', (c) => (data += c));
+          res.on('end', () => {
+            try {
+              const j = JSON.parse(data);
+              if (j.code === 200 && j.data && j.data.lead_id) resolve(j.data.lead_id);
+              else { console.error('[okki] push rejected:', JSON.stringify(j).slice(0, 300)); resolve(null); }
+            } catch { console.error('[okki] push bad response:', data.slice(0, 200)); resolve(null); }
+          });
+        }
+      );
+      req.on('error', (e) => { console.error('[okki] push error:', e.message); resolve(null); });
+      req.setTimeout(12000, () => { req.destroy(new Error('timeout')); });
+      req.end(body);
+    } catch (e) {
+      console.error('[okki] push failed:', e.message);
+      resolve(null);
+    }
+  });
+}
+
+/** 从台账记录映射 OKKI 线索字段（五站字段名不同，此处归一） */
+function okkiLeadFromRecord(rec) {
+  const site = String(rec.site || '');
+  const origin = OKKI_ORIGIN[site];
+  if (!origin) return null; // 未知站点不推（DEPLOY-TEST 等）
+
+  const company = String(rec.org || rec.company || rec.name || '').trim().slice(0, 120);
+  const contact = String(rec.name || '').trim().slice(0, 50);
+  const email = String(rec.email || '').trim();
+  const phone = String(rec.phone || '').trim();
+  const country = String(rec.country || rec.region || '').trim().slice(0, 60);
+  const topic = String(rec.topic || (Array.isArray(rec.intents) ? rec.intents.join(',') : rec.formType || rec.market || '')).trim().slice(0, 200);
+  const message = String(rec.message || '').trim().slice(0, 800);
+
+  // 客户：优先用真实姓名，没姓名用公司名；必须有邮箱或电话
+  const customer = { main_customer_flag: 1 };
+  if (contact) customer.name = contact;
+  else if (company) customer.name = company;
+  if (email) customer.email = email;
+  if (phone) { customer.tel = phone; customer.tel_area_code = phone.startsWith('0') ? '' : '86'; }
+
+  // 必填：name（线索名）、老客户编码（自定义必填，唯一可追溯）
+  const stamp = Date.now().toString(36).toUpperCase();
+  const rand = crypto.randomBytes(3).toString('hex').toUpperCase();
+  const code = `WWW-${site}-${stamp}-${rand}`;
+
+  const payload = {
+    name: (company || contact || '官网询盘').slice(0, 60),
+    origin_list: [origin],
+    remark: [`五站官网询盘｜站点 ${site}`, topic && `来意 ${topic}`, message && `需求 ${message}`, email && `邮箱 ${email}`, phone && `电话 ${phone}`].filter(Boolean).join('；').slice(0, 900),
+    '33817330503314': code,
+    customers: [customer],
+  };
+  if (company) payload.company_name = company;
+  if (country) payload.country = country.length === 2 ? country.toUpperCase() : country;
+  return payload;
+}
+
+/** 去重：同 email+site 在 24h 内已推过则跳过。笨办法但够用：扫最近台账里的 okki_lead_id 标记 */
+function okkiAlreadyPushed(rec, allLeads) {
+  const email = String(rec.email || '').trim().toLowerCase();
+  if (!email) return false;
+  const since = Date.now() - 24 * 3600 * 1000;
+  return allLeads.some((r) => {
+    if (!r.okki_lead_id) return false;
+    if (String(r.email || '').trim().toLowerCase() !== email) return false;
+    if (String(r.site) !== String(rec.site)) return false;
+    const t = new Date(r.ts || r._received || 0).getTime();
+    return t >= since;
+  });
+}
+
+/** 台账落盘成功后调用：异步推 OKKI，失败只记日志。 */
+async function pushToOkki(rec) {
+  const cred = loadOkkiCred();
+  if (!cred) return;
+  const payload = okkiLeadFromRecord(rec);
+  if (!payload) { console.log('[okki] skip unknown site:', rec.site); return; }
+  if (okkiAlreadyPushed(rec, loadLeads())) { console.log('[okki] skip duplicate:', rec.site, rec.email); return; }
+  const token = await okkiToken(cred);
+  if (!token) return;
+  const leadId = await okkiPushLead(token, cred, payload);
+  if (leadId) {
+    console.log('[okki] pushed:', rec.site, leadId);
+    // 回写标记到刚落盘的那条台账（按 _received 精确定位，避免误标别人）
+    try {
+      const file = path.join(LEAD_DIR, `leads-${String(rec.ts || '').slice(0, 7)}.jsonl`);
+      const lines = fs.readFileSync(file, 'utf8').split('\n');
+      let hit = false;
+      const out = lines.map((line) => {
+        if (!line.trim() || hit) return line;
+        try {
+          const o = JSON.parse(line);
+          if (o._received === rec._received && o.site === rec.site) {
+            o.okki_lead_id = leadId; hit = true;
+            return JSON.stringify(o);
+          }
+        } catch { /* 坏行原样保留 */ }
+        return line;
+      });
+      if (hit) fs.writeFileSync(file, out.join('\n'), 'utf8');
+    } catch (e) {
+      console.error('[okki] mark lead id failed:', e.message);
+    }
+  }
 }
 
 /* ───────────────────────── 主路由 ───────────────────────── */
@@ -426,6 +611,12 @@ const server = http.createServer(async (req, res) => {
   } catch (e) {
     console.error('[leadlog] easell self-log failed:', e.message);
   }
+  // 推 OKKI（五站统一在台账落盘点触发，失败不影响访客致谢页）
+  pushToOkki({
+    site: 'EASELL', ts: new Date().toISOString(), _received: new Date().toISOString(),
+    name: lead.name, org: lead.org, phone: lead.phone, email: lead.email,
+    region: lead.region, topic: lead.topic, message: lead.message,
+  }).catch((e) => console.error('[okki] unexpected error:', e.message));
 
   respond(page('留言已收到',
     '<p>我们会在<strong>一个工作日内</strong>与你联系。着急的话可以直接拨打服务热线 <strong>0731-88766800</strong>。</p>'));
