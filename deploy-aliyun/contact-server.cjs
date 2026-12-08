@@ -259,6 +259,62 @@ function summarizeLeads(records) {
   };
 }
 
+/* ─────────────────── 反垃圾（2026-12-08）：挡 bot 灌水，保护 OKKI 线索池 ───────────────────
+ * 通用规则，不依赖固定邮箱黑名单（bot 会换邮箱）：
+ *   1) 内容关键词：博彩/财讯钓鱼链接、SEO 获客推广话术
+ *   2) 测试单：@example.* 邮箱、okki-push-test、请勿跟进/verify 等联调残留
+ *   3) 行为特征：同一邮箱 24h 内重复提交 ≥3 次（轰炸）；org=google + 非英语乱码短留言
+ *   4) 内部测试邮箱：公司自测地址（明确、固定的小集合）
+ * 判定为垃圾时：仍回致谢页给访客（不暴露拦截），但不落台账、不推 OKKI、不转钉钉。
+ * 保守原则：message 为空的询盘一律放行（可能是懒得填留言的真客户），绝不误伤真单。
+ */
+const SPAM_CONTENT = [
+  /telegra\.ph/i,
+  /(read the news|earn|make money|guide decisions).{0,60}(\$50|50,?000,?000|photonic|million)/i,
+  /\$50[,\s]?000[,\s]?000/i,
+  /leadgen|lead\s?generation|ultralead|boostlead|trysemly|semly\.ai|boostedge/i,
+  /if i were a customer|would you call me|checked.{0,30}chatgpt|competitors are recommended|the clock would already be running/i,
+];
+const SPAM_TEST = [
+  /@example\.(com|org|net|test)$/i,
+  /okki-push-test|勿跟进|please ignore|fieldtest|自动化.*(验证|测试)|请勿跟进/i,
+];
+const INTERNAL_TEST_EMAILS = new Set([
+  'steven@yuhao.group', 'adseller@gmail.com', '35690138@qq.com', '356@qq.com',
+]);
+
+/** 返回垃圾原因字符串；正常返回 null。allLeads 用于频率判定，可为空数组。 */
+function spamReason(rec, allLeads) {
+  const text = ['message', 'topic', 'org', 'company', 'name', 'region']
+    .map((k) => String(rec[k] || '')).join(' | ');
+  const email = String(rec.email || '').trim().toLowerCase();
+
+  for (const re of SPAM_CONTENT) if (re.test(text)) return 'content-scam-or-promo';
+  for (const re of SPAM_TEST) if (re.test(text) || re.test(email)) return 'test-record';
+  if (INTERNAL_TEST_EMAILS.has(email)) return 'internal-test-email';
+
+  // 行为：同一邮箱 24h 内 ≥3 次视为轰炸
+  if (email && /.+@.+\..+/.test(email)) {
+    const since = Date.now() - 24 * 3600 * 1000;
+    const n = allLeads.filter((r) =>
+      String(r.email || '').trim().toLowerCase() === email &&
+      new Date(r._received || r.ts || 0).getTime() >= since
+    ).length;
+    if (n >= 2) return 'email-flood'; // 含本次即第 3 条
+  }
+
+  // 行为：org=google（或空）+ 留言是小语种乱码/问价模板，且来自免费邮箱
+  const org = String(rec.org || rec.company || '').trim().toLowerCase();
+  const msg = String(rec.message || '').trim();
+  const freeMail = /@(gmail|hotmail|yahoo|outlook|qq|msn)\./i.test(email);
+  if (freeMail && (org === 'google' || !org) && msg &&
+      /\b(price|cena|kaina|pris|harga|prix|preis|precio|가격|قيمة|цена)\b/i.test(msg) &&
+      msg.length < 60) {
+    return 'bot-price-template';
+  }
+  return null;
+}
+
 /** 处理 /api/lead-log：POST=上报，GET=取数（mode=raw|summary） */
 async function handleLeadLog(req, res, u) {
   if (!leadTokenOk(req, u)) return jsonOut(res, 401, { ok: false, error: 'unauthorized' });
@@ -267,6 +323,12 @@ async function handleLeadLog(req, res, u) {
     if (!body || typeof body !== 'object') return jsonOut(res, 400, { ok: false, error: 'invalid json' });
     if (!body.site) return jsonOut(res, 400, { ok: false, error: 'site required' });
     try {
+      // 反垃圾：命中则不落台账、不推 OKKI，但对上游仍回 200（不暴露拦截、不影响访客致谢页）
+      const spam = spamReason(body, loadLeads());
+      if (spam) {
+        console.log('[antispam] blocked:', spam, body.site, String(body.email || '').slice(0, 40));
+        return jsonOut(res, 200, { ok: true, filtered: spam });
+      }
       const rec = appendLead(body);
       console.log('[leadlog] saved:', rec.site, rec.ts);
       // 推 OKKI：不 await 到底层网络之外——用 fire-and-forget，访客响应不受 OKKI 可用性影响
@@ -571,6 +633,13 @@ const server = http.createServer(async (req, res) => {
   }
   if (!lead.phone && lead.email && !/.+@.+\..+/.test(lead.email)) {
     return respond(page('邮箱格式不对', '<p>请返回检查邮箱地址是否正确，或改为填写手机号。</p>'));
+  }
+
+  // 反垃圾：命中则假装成功回致谢页，但不转钉钉、不落台账、不推 OKKI
+  const spam = spamReason({ ...lead, email: lead.email, org: lead.org }, loadLeads());
+  if (spam) {
+    console.log('[antispam] blocked easell:', spam, String(lead.email || '').slice(0, 40));
+    return respond(page('已收到', '<p>您的留言已收到。</p>'));
   }
 
   // 转发群机器人：钉钉为主、企微兜底（errcode!==0 → 记日志，不丢单不阻塞）
